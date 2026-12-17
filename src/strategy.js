@@ -19,15 +19,28 @@ function driftR(marketPrice, referenceEntry, riskDistance) {
   return (marketPrice - referenceEntry) / riskDistance;
 }
 
-// Filter entry: likuiditas wajib; tren EMA50 hanya bila diaktifkan.
+const fmtUsdt = (v) => `$${Math.round(Number(v) || 0).toLocaleString('id-ID')}`;
+const fmtNum = (v) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '-';
+  return n >= 1 ? n.toFixed(4).replace(/\.?0+$/, '') : n.toPrecision(4);
+};
+
+// Filter entry sesuai toggle aktif: likuiditas (toggle + ambang) dan
+// tren EMA50 harian. Filter mati tidak menggagalkan. Alasan menyebut
+// nilai aktual supaya kartu sinyal jelas.
 function entryFilterReasons(signal, cfg) {
   const reasons = [];
-  if (!(signal.volume24hUsdt >= cfg.minVolume24hUsdt)) {
-    reasons.push(`likuiditas ${Math.round(signal.volume24hUsdt || 0)} < ${cfg.minVolume24hUsdt} USDT`);
+  if (cfg.liquidityFilter !== false
+    && !(signal.volume24hUsdt >= cfg.minVolume24hUsdt)) {
+    reasons.push(`likuiditas ${fmtUsdt(signal.volume24hUsdt)} < ${fmtUsdt(cfg.minVolume24hUsdt)}`);
   }
   if (cfg.trendFilterEma50) {
-    if (signal.ema50Daily == null) reasons.push('EMA50 harian tidak diketahui');
-    else if (!(signal.marketPrice > signal.ema50Daily)) reasons.push('di bawah EMA50 harian');
+    if (signal.ema50Daily == null) {
+      reasons.push('EMA50 harian tidak diketahui (data candle harian tidak cukup)');
+    } else if (!(signal.marketPrice > signal.ema50Daily)) {
+      reasons.push(`di bawah EMA50 harian (harga ${fmtNum(signal.marketPrice)} < EMA50 ${fmtNum(signal.ema50Daily)})`);
+    }
   }
   return reasons;
 }
@@ -93,10 +106,23 @@ function levelsFromEntry(entry, riskDistance) {
   };
 }
 
-// Keputusan exit satu posisi pada harga live.
-// Urutan: TP2 penuh -> stop (SL -1R / impas setelah TP1) -> tandai TP1.
+// Target exit penuh terkunci di posisi saat dibuka (2R atau 3R).
+// Posisi lama tanpa field exitTargetR = TP2, seperti aturan semula.
+function exitTargetR(pos) {
+  return Number(pos?.exitTargetR) === 3 ? 3 : 2;
+}
+
+// Keputusan exit satu posisi pada harga live, mengikuti target terkunci
+// posisi itu (bukan setting dashboard sekarang).
+// Urutan: exit penuh TP2/TP3 -> stop (SL -1R / impas setelah TP1) -> tandai TP1.
 function exitDecision(pos, price) {
-  if (price >= pos.tp2) return { action: 'close', reason: 'TP2', exitPrice: pos.tp2 };
+  const targetR = exitTargetR(pos);
+  const targetPrice = targetR === 3
+    ? (pos.tp3 ?? pos.entry + 3 * pos.riskDistance)
+    : pos.tp2;
+  if (price >= targetPrice) {
+    return { action: 'close', reason: `TP${targetR}`, exitPrice: targetPrice };
+  }
   const stop = pos.tpHit >= 1 ? pos.entry : pos.stopLoss;
   if (price <= stop) {
     return pos.tpHit >= 1
@@ -143,6 +169,6 @@ function pickEntryCandidate(signals, cfg) {
 
 module.exports = {
   signalStatus, driftR, entryFilterReasons, scoreSignal,
-  positionSizeUsdt, equityUsdt, levelsFromEntry, exitDecision,
+  positionSizeUsdt, equityUsdt, levelsFromEntry, exitDecision, exitTargetR,
   closePnl, ema, pickEntryCandidate,
 };

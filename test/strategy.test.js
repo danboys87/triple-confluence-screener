@@ -93,3 +93,55 @@ test('skor 0-100 dengan rincian komponen', () => {
   assert.ok(total > 0 && total <= 100);
   assert.equal(Object.keys(parts).length, 8);
 });
+
+test('toggle likuiditas mati meloloskan volume kecil; ambang mengubah gerbang', () => {
+  const sig = { volume24hUsdt: 283_847, marketPrice: 10, ema50Daily: 9 };
+  const on = { ...cfg, liquidityFilter: true, minVolume24hUsdt: 1_000_000 };
+  const reasons = s.entryFilterReasons(sig, on);
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0], /likuiditas \$283\.847 < \$1\.000\.000/);
+  // Mati: tidak ada gerbang likuiditas berapa pun volumenya.
+  assert.equal(s.entryFilterReasons(sig, { ...on, liquidityFilter: false }).length, 0);
+  assert.equal(s.entryFilterReasons({ ...sig, volume24hUsdt: 0 }, { ...on, liquidityFilter: false }).length, 0);
+  // Ambang 500 ribu vs 2 juta mengubah hasil untuk volume yang sama.
+  const mid = { ...sig, volume24hUsdt: 750_000 };
+  assert.equal(s.entryFilterReasons(mid, { ...on, minVolume24hUsdt: 500_000 }).length, 0);
+  assert.equal(s.entryFilterReasons(mid, { ...on, minVolume24hUsdt: 1_000_000 }).length, 1);
+  const big = { ...sig, volume24hUsdt: 1_500_000 };
+  assert.equal(s.entryFilterReasons(big, { ...on, minVolume24hUsdt: 1_000_000 }).length, 0);
+  assert.equal(s.entryFilterReasons(big, { ...on, minVolume24hUsdt: 2_000_000 }).length, 1);
+});
+
+test('EMA50 nyala memblokir di bawah EMA dan data tidak cukup, dengan nilai aktual', () => {
+  const on = { ...cfg, liquidityFilter: false, trendFilterEma50: true };
+  const below = s.entryFilterReasons({ volume24hUsdt: 0, marketPrice: 0.653, ema50Daily: 0.7 }, on);
+  assert.equal(below.length, 1);
+  assert.match(below[0], /di bawah EMA50 harian \(harga 0\.6530 < EMA50 0\.7000\)/);
+  const unknown = s.entryFilterReasons({ volume24hUsdt: 0, marketPrice: 10, ema50Daily: null }, on);
+  assert.equal(unknown.length, 1);
+  assert.match(unknown[0], /tidak diketahui/);
+  assert.equal(s.entryFilterReasons({ volume24hUsdt: 0, marketPrice: 11, ema50Daily: 10 }, on).length, 0);
+  // Mati: di bawah EMA pun lolos.
+  assert.equal(s.entryFilterReasons(
+    { volume24hUsdt: 0, marketPrice: 9, ema50Daily: 10 },
+    { ...on, trendFilterEma50: false }).length, 0);
+});
+
+test('exit TP3 menutup di +3R bukan +2R; posisi lama terkunci TP2', () => {
+  const lv = s.levelsFromEntry(100, 5); // TP1 105, TP2 110, TP3 115
+  const tp3 = { ...lv, tpHit: 1, exitTargetR: 3 };
+  assert.equal(s.exitDecision(tp3, 111).action, 'hold'); // lewat TP2, belum TP3
+  const close3 = s.exitDecision(tp3, 116);
+  assert.equal(close3.reason, 'TP3');
+  assert.equal(close3.exitPrice, 115);
+  // Lompat langsung melewati TP3 sebelum TP1 tercatat: tetap close TP3.
+  assert.equal(s.exitDecision({ ...lv, tpHit: 0, exitTargetR: 3 }, 120).reason, 'TP3');
+  // SL/impas sama untuk target TP3.
+  assert.equal(s.exitDecision({ ...lv, tpHit: 0, exitTargetR: 3 }, 94).reason, 'SL');
+  assert.match(s.exitDecision(tp3, 99).reason, /impas/);
+  // Posisi lama tanpa exitTargetR = TP2, walau setting sekarang TP3.
+  const legacy = { ...lv, tpHit: 1 };
+  assert.equal(s.exitTargetR(legacy), 2);
+  assert.equal(s.exitDecision(legacy, 111).reason, 'TP2');
+  assert.equal(s.exitDecision(legacy, 111).exitPrice, 110);
+});

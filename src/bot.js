@@ -10,7 +10,7 @@ const strategy = require('./strategy');
 const clients = require('./clients');
 const { loadState, saveState } = require('./state');
 const { effectiveConfig, saveSettings } = require('./settings');
-const { COMPOUND_PCTS } = require('./config');
+const { COMPOUND_PCTS, LIQUIDITY_THRESHOLDS_USDT, EXIT_TARGET_RS } = require('./config');
 const live = require('./live');
 
 function log(msg) {
@@ -141,15 +141,16 @@ async function openPaperPosition(cfg, state, pick, modal) {
     symbol: pick.symbol,
     modalUsdt: modal,
     sizingMode: cfg.compounding ? `compounding ${cfg.compoundPct}%` : 'tetap',
+    exitTargetR: strategy.exitTargetR({ exitTargetR: cfg.exitTargetR }),
     ...lv,
     tpHit: 0,
     score: pick.score,
     openedAt: new Date().toISOString(),
     lastPrice: pick.marketPrice,
   };
-  log(`BUKA paper ${pick.symbol} modal ${modal.toFixed(2)} USDT @ ${lv.entry} skor ${pick.score.toFixed(1)}`);
+  log(`BUKA paper ${pick.symbol} modal ${modal.toFixed(2)} USDT @ ${lv.entry} skor ${pick.score.toFixed(1)} exit TP${state.position.exitTargetR}`);
   await clients.notifyTelegram(cfg,
-    `[PAPER] Buka ${pick.symbol} ${modal.toFixed(2)} USDT @ ${lv.entry} SL ${lv.stopLoss} TP2 ${lv.tp2}`);
+    `[PAPER] Buka ${pick.symbol} ${modal.toFixed(2)} USDT @ ${lv.entry} SL ${lv.stopLoss} TP${state.position.exitTargetR} ${state.position.exitTargetR === 3 ? lv.tp3 : lv.tp2}`);
   return state.position;
 }
 
@@ -183,6 +184,7 @@ async function openLivePosition(cfg, state, pick, modal, deps = {}) {
     modalUsdt: modal, riskDistance: pick.riskDistance, score: pick.score,
     signalPrice: pick.marketPrice,
     sizingMode: cfg.compounding ? `compounding ${cfg.compoundPct}%` : 'tetap',
+    exitTargetR: strategy.exitTargetR({ exitTargetR: cfg.exitTargetR }),
     baseCoin: info.baseCoin, quantityPrecision: info.quantityPrecision,
     placedAt: new Date().toISOString(),
   };
@@ -231,6 +233,7 @@ async function settleBuyOrder(cfg, state, pending, order) {
       qty,
       modalUsdt: order.quoteVolume > 0 ? order.quoteVolume : pending.modalUsdt,
       sizingMode: pending.sizingMode,
+      exitTargetR: strategy.exitTargetR(pending),
       ...lv,
       tpHit: 0,
       score: pending.score,
@@ -247,7 +250,7 @@ async function settleBuyOrder(cfg, state, pending, order) {
     log(`BUKA LIVE ${pending.symbol} modal ${state.position.modalUsdt.toFixed(2)} USDT `
       + `qty ${qty} @ ${entry} skor ${Number(pending.score).toFixed(1)}`);
     await clients.notifyTelegram(cfg,
-      `[LIVE] Buka ${pending.symbol} ${state.position.modalUsdt.toFixed(2)} USDT @ ${entry} SL ${lv.stopLoss} TP2 ${lv.tp2}`);
+      `[LIVE] Buka ${pending.symbol} ${state.position.modalUsdt.toFixed(2)} USDT @ ${entry} SL ${lv.stopLoss} TP${state.position.exitTargetR} ${state.position.exitTargetR === 3 ? lv.tp3 : lv.tp2}`);
     return state.position;
   }
   if (order && live.isFinal(order)) {
@@ -275,6 +278,7 @@ async function closePosition(cfg, state, reason, exitPrice, deps = {}) {
     symbol: pos.symbol,
     modalUsdt: pos.modalUsdt,
     sizingMode: pos.sizingMode,
+    exitTargetR: strategy.exitTargetR(pos),
     entry: pos.entry,
     exitPrice,
     reason,
@@ -364,6 +368,7 @@ async function settleSellOrder(cfg, state, pending, order) {
       symbol: pos.symbol,
       modalUsdt: pos.modalUsdt,
       sizingMode: pos.sizingMode,
+      exitTargetR: strategy.exitTargetR(pos),
       entry: pos.entry,
       exitPrice,
       reason: pending.reason,
@@ -537,6 +542,8 @@ function dashboardHtml(baseCfg, csrfToken) {
   const scan = state.lastScan;
   const visibleSignals = (scan?.signals || []).filter((s) => s.status !== 'Terlambat');
 
+  const posExitR = pos ? strategy.exitTargetR(pos) : null;
+  const posExitPrice = pos ? (posExitR === 3 ? (pos.tp3 ?? pos.entry + 3 * pos.riskDistance) : pos.tp2) : null;
   const posCard = pos ? `
     <div class="card">
       <div class="row"><strong>${escapeHtml(pos.symbol)}</strong>
@@ -547,10 +554,11 @@ function dashboardHtml(baseCfg, csrfToken) {
         <div><span>Harga terakhir</span><strong>${fmtPrice(pos.lastPrice)}</strong></div>
         <div><span>PnL floating</span><strong class="${cls(st.floating?.netUsdt || 0)}">${signed(st.floating?.netUsdt || 0)}</strong></div>
         <div><span>SL</span><strong>${fmtPrice(pos.tpHit >= 1 ? pos.entry : pos.stopLoss)}${pos.tpHit >= 1 ? ' (impas)' : ''}</strong></div>
-        <div><span>TP1 / TP2</span><strong>${fmtPrice(pos.tp1)} / ${fmtPrice(pos.tp2)}</strong></div>
+        <div><span>TP1 / Exit penuh</span><strong>${fmtPrice(pos.tp1)} / TP${posExitR} ${fmtPrice(posExitPrice)}</strong></div>
         <div><span>Skor entry</span><strong>${Number(pos.score || 0).toFixed(1)}</strong></div>
         <div><span>Dibuka</span><strong>${fmtTimeWib(pos.openedAt)}</strong></div>
       </div>
+      ${posExitR !== cfg.exitTargetR ? `<div class="note">Exit posisi ini terkunci TP${posExitR} sejak dibuka; setting sekarang TP${cfg.exitTargetR} berlaku posisi berikutnya.</div>` : ''}
       <form method="post" action="/position/close" onsubmit="return confirm('Tutup posisi ${escapeHtml(pos.symbol)} sekarang di harga pasar?')" style="margin-top:14px">
         <input type="hidden" name="csrf" value="${csrfToken}">
         <button type="submit" class="btn danger" ${st.changeEnabled ? '' : 'disabled'}>Tutup Posisi Manual</button>
@@ -577,6 +585,49 @@ function dashboardHtml(baseCfg, csrfToken) {
           ${COMPOUND_PCTS.map((p) => `<button class="btn ${cfg.compoundPct === p ? 'active' : ''}" name="compoundPct" value="${p}" ${st.changeEnabled ? '' : 'disabled'}>${p}%</button>`).join('')}
         </div>
       </form>
+      ${st.changeEnabled ? '' : '<div class="note">Perubahan dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan.</div>'}
+    </div>`;
+
+  const liqLabel = (v) => (v >= 1_000_000 ? `≥${v / 1_000_000} juta USDT` : `≥${v / 1000} ribu USDT`);
+  const toggleBtns = (name, on) => `
+        <div class="btnrow">
+          <button class="btn ${on ? 'active' : ''}" name="${name}" value="true" ${st.changeEnabled ? '' : 'disabled'}>Nyala</button>
+          <button class="btn ${!on ? 'active' : ''}" name="${name}" value="false" ${st.changeEnabled ? '' : 'disabled'}>Mati</button>
+        </div>`;
+  const strategyControls = `
+    <div class="card">
+      <div class="row"><strong>Filter entry &amp; exit</strong>
+      <span class="note">berlaku scan/posisi berikutnya</span></div>
+
+      <form method="post" action="/settings/strategy" style="margin-top:12px">
+        <input type="hidden" name="csrf" value="${csrfToken}">
+        <strong>Filter likuiditas</strong>
+        <div class="note">Entry hanya pair dengan volume 24 jam di atas ambang terpilih. Mati = tanpa gerbang likuiditas.</div>
+        ${toggleBtns('liquidityFilter', cfg.liquidityFilter)}
+      </form>
+      <form method="post" action="/settings/strategy" style="margin-top:8px">
+        <input type="hidden" name="csrf" value="${csrfToken}">
+        <div class="btnrow">
+          ${LIQUIDITY_THRESHOLDS_USDT.map((v) => `<button class="btn ${cfg.minVolume24hUsdt === v ? 'active' : ''}" name="minVolume24hUsdt" value="${v}" ${st.changeEnabled ? '' : 'disabled'}>${liqLabel(v)}</button>`).join('')}
+        </div>
+      </form>
+
+      <form method="post" action="/settings/strategy" style="margin-top:14px">
+        <input type="hidden" name="csrf" value="${csrfToken}">
+        <strong>Filter tren EMA50 harian</strong>
+        <div class="note">Nyala = entry hanya bila harga di atas EMA50 harian (candle harian tertutup). Data EMA50 tidak cukup = tidak dibuka.</div>
+        ${toggleBtns('trendFilterEma50', cfg.trendFilterEma50)}
+      </form>
+
+      <form method="post" action="/settings/strategy" style="margin-top:14px">
+        <input type="hidden" name="csrf" value="${csrfToken}">
+        <strong>Exit penuh</strong>
+        <div class="note">Posisi baru ditutup penuh di target terpilih (sebelum TP1 SL -1R, setelah TP1 stop impas). Posisi terbuka tidak berubah, exit-nya terkunci saat dibuka.</div>
+        <div class="btnrow">
+          ${EXIT_TARGET_RS.map((r) => `<button class="btn ${cfg.exitTargetR === r ? 'active' : ''}" name="exitTargetR" value="${r}" ${st.changeEnabled ? '' : 'disabled'}>TP${r} (+${r}R)</button>`).join('')}
+        </div>
+      </form>
+      ${pos && posExitR !== cfg.exitTargetR ? `<div class="note">Posisi terbuka ${escapeHtml(pos.symbol)} exit-nya terkunci TP${posExitR}; setting TP${cfg.exitTargetR} berlaku posisi berikutnya.</div>` : ''}
       ${st.changeEnabled ? '' : '<div class="note">Perubahan dinonaktifkan — isi DASHBOARD_PASSWORD untuk mengaktifkan.</div>'}
     </div>`;
 
@@ -666,9 +717,12 @@ h1{font-size:20px;margin:0}
     <p>Entry referensi close[1]; status <strong>Layak</strong> bila geseran harga pasar
     &le; 0,25R, <strong>Tunggu</strong> 0,25–1R, <strong>Terlambat</strong> di atas 1R
     atau TP1 referensi sudah tersentuh. Entry paper hanya Layak berumur &le; 2 candle,
-    skor tertinggi, maks 1 posisi, filter likuiditas volume 24 jam &ge; 1 juta USDT.</p>
-    <p>Exit: SL -1R, setelah TP1 stop impas, exit penuh TP2 +2R (TP3 referensi).
-    Fee estimasi 0,1%/sisi. Modal tetap ${money(cfg.positionUsdt)} atau compounding
+    skor tertinggi, maks 1 posisi. Filter aktif sekarang: likuiditas
+    ${cfg.liquidityFilter ? `nyala, volume 24 jam &ge; ${liqLabel(cfg.minVolume24hUsdt).slice(1)}` : 'mati'},
+    tren EMA50 harian ${cfg.trendFilterEma50 ? 'nyala' : 'mati'}.</p>
+    <p>Exit posisi baru: SL -1R, setelah TP1 stop impas, exit penuh
+    TP${cfg.exitTargetR} +${cfg.exitTargetR}R. Fee estimasi 0,1%/sisi.
+    Modal tetap ${money(cfg.positionUsdt)} atau compounding
     persen equity, bisa diganti di Dashboard.</p>
     ${cfg.liveTrading ? `<p><strong>Mode LIVE</strong> spot Bitget. Pengaman aktif:
     kill switch ${cfg.killSwitch ? 'AKTIF (open baru diblokir)' : 'mati'},
@@ -679,6 +733,7 @@ h1{font-size:20px;margin:0}
     : `<p class="note">Mode PAPER/dry-run. Live hanya aktif bila LIVE_TRADING=true
     dan ketiga key Bitget lengkap di Railway Variables.</p>`}
   </div>
+  ${strategyControls}
 </section>
 
 <script>
@@ -744,6 +799,13 @@ function createDashboardServer(baseCfg, runtime = {}, options = {}) {
           floating: st.floating,
           history: st.state.history.slice(0, 30),
           lastScan: st.state.lastScan,
+          strategy: {
+            liquidityFilter: st.cfg.liquidityFilter,
+            minVolume24hUsdt: st.cfg.minVolume24hUsdt,
+            trendFilterEma50: st.cfg.trendFilterEma50,
+            exitTargetR: st.cfg.exitTargetR,
+            source: st.cfg.settingsSource,
+          },
           sizing: {
             compounding: st.cfg.compounding,
             compoundPct: st.cfg.compoundPct,
@@ -754,7 +816,8 @@ function createDashboardServer(baseCfg, runtime = {}, options = {}) {
         }));
       }
       if (req.method === 'POST'
-        && (url.pathname === '/settings/sizing' || url.pathname === '/position/close')) {
+        && (url.pathname === '/settings/sizing' || url.pathname === '/settings/strategy'
+          || url.pathname === '/position/close')) {
         if (!baseCfg.dashboardPassword) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
           return res.end('Dinonaktifkan: isi DASHBOARD_PASSWORD terlebih dahulu.');
@@ -767,14 +830,23 @@ function createDashboardServer(baseCfg, runtime = {}, options = {}) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
           return res.end('token CSRF tidak valid');
         }
-        if (url.pathname === '/settings/sizing') {
+        if (url.pathname === '/settings/sizing' || url.pathname === '/settings/strategy') {
           const patch = {};
-          if (params.compounding !== undefined) {
-            patch.compounding = params.compounding === true || params.compounding === 'true';
+          for (const key of ['compounding', 'liquidityFilter', 'trendFilterEma50']) {
+            if (params[key] !== undefined) patch[key] = params[key] === true || params[key] === 'true';
           }
           if (params.compoundPct !== undefined) patch.compoundPct = Number(params.compoundPct);
-          saveSettings(baseCfg, patch);
-          log(`setting modal diubah: ${JSON.stringify(patch)}`);
+          if (params.minVolume24hUsdt !== undefined) {
+            patch.minVolume24hUsdt = Number(params.minVolume24hUsdt);
+          }
+          if (params.exitTargetR !== undefined) patch.exitTargetR = Number(params.exitTargetR);
+          try {
+            saveSettings(baseCfg, patch);
+          } catch (e) {
+            res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+            return res.end(e.message);
+          }
+          log(`setting diubah (${url.pathname}): ${JSON.stringify(patch)}`);
         } else {
           const close = runtime.manualClose || (() => manualClose(baseCfg));
           const result = await close();
@@ -835,6 +907,8 @@ async function run(cfg, deps = {}) {
   }
   const eff = effectiveConfig(cfg);
   log(`modal: ${eff.compounding ? `compounding ${eff.compoundPct}% equity` : `tetap ${eff.positionUsdt} USDT`}`);
+  log(`filter likuiditas ${eff.liquidityFilter ? `nyala >= ${eff.minVolume24hUsdt} USDT` : 'mati'}, `
+    + `EMA50 harian ${eff.trendFilterEma50 ? 'nyala' : 'mati'}, exit penuh TP${eff.exitTargetR}`);
 
   let scanning = false;
   const safeScan = async (why) => {

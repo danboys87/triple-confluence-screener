@@ -19,11 +19,18 @@ private. **Modul live belum teruji dengan order asli** — uji kecil dulu.
 - Status sinyal: **Layak** geseran harga pasar dari `close[1]` ≤ 0,25R,
   **Tunggu** 0,25–1R, **Terlambat** > 1R atau TP1 referensi sudah tersentuh.
   Entry hanya Layak berumur ≤ 2 candle, skor ranking 0–100 tertinggi,
-  maks 1 posisi. Filter likuiditas volume 24 jam ≥ 1.000.000 USDT.
-  Filter tren EMA50 harian tersedia sebagai opsi, default mati.
+  maks 1 posisi. Filter entry bisa diklik di tab Strategi dashboard:
+  likuiditas (toggle nyala/mati, default nyala; ambang volume 24 jam
+  ≥500 ribu / ≥1 juta / ≥2 juta USDT, default 1 juta) dan tren EMA50
+  harian (toggle, default mati; nyala = entry hanya di atas EMA50 dari
+  candle harian tertutup, data tidak cukup = tidak dibuka). Kartu sinyal
+  menyebut filter yang menggagalkan beserta nilai aktualnya.
 - Entry paper di harga pasar saat scan, SL/TP digeser jarak R sama.
-  Exit: SL -1R, setelah TP1 stop impas di entry, exit penuh TP2 +2R
-  (TP3 hanya referensi). Fee estimasi spot 0,1%/sisi dipotong terpisah.
+  Exit: SL -1R, setelah TP1 stop impas di entry, exit penuh sesuai
+  pilihan tab Strategi: **TP2 +2R (default) atau TP3 +3R**, tinggal klik.
+  Aturan exit terkunci saat posisi dibuka — mengganti setting tidak
+  mengubah posisi yang sedang terbuka (posisi lama tanpa catatan target
+  = TP2). Fee estimasi spot 0,1%/sisi dipotong terpisah.
 - Modal: **tetap** 50 USDT per posisi (default), atau **compounding**
   persen equity (pilihan 25/50/75/100%, default 100%). Equity = 50 + PnL
   close. Mode dan persen bisa diganti dari dashboard, berlaku posisi
@@ -33,7 +40,7 @@ private. **Modul live belum teruji dengan order asli** — uji kecil dulu.
 
 - Scan tiap 4 jam, 1 menit setelah candle tutup:
   03.01/07.01/11.01/15.01/19.01/23.01 WIB (penjadwalan internal bot).
-- Cek posisi tiap 5 menit (exit SL/impas/TP2 di harga live).
+- Cek posisi tiap 5 menit (exit SL/impas/TP2-atau-TP3 terkunci di harga live).
 - Screener tetap jalan walau ada posisi; auto-open hanya bila slot kosong.
 
 ## Dashboard
@@ -41,7 +48,9 @@ private. **Modul live belum teruji dengan order asli** — uji kecil dulu.
 Tab Dashboard/Screener/Posisi/Strategi, gelap dan ringkas: kartu
 equity/PnL close/menang-kalah-impas, kartu posisi terbuka dengan PnL
 floating dan tombol tutup manual (konfirmasi), kontrol modal
-tetap/compounding, screener hanya sinyal Layak + Tunggu (Terlambat
+tetap/compounding, kontrol filter likuiditas/EMA50 dan exit TP2/TP3 di
+tab Strategi (tersimpan di `settings.json`, berlaku scan/posisi
+berikutnya), screener hanya sinyal Layak + Tunggu (Terlambat
 disembunyikan, jumlahnya disebut), riwayat close. Badge **PAPER**/**LIVE** selalu tampil sesuai mode. `/health` terbuka, `/api/status` JSON.
 
 Mengubah setting dan close manual butuh `DASHBOARD_PASSWORD` terpasang
@@ -67,6 +76,9 @@ langsung (tidak ada file `.env` yang dimuat otomatis).
    - `DATA_DIR=/data`
    - `DASHBOARD_PASSWORD=<password kuat>` (wajib, dashboard publik)
    - opsional: `POSITION_USDT`, `COMPOUNDING`, `COMPOUND_PCT`,
+     `LIQUIDITY_FILTER`, `MIN_VOLUME_24H_USDT`, `TREND_FILTER_EMA50`,
+     `EXIT_TARGET_R` (2/3) sebagai default awal filter/exit — sesudah
+     diubah dari dashboard, setting tersimpan yang berlaku,
      `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` untuk notifikasi buka/tutup.
 4. Deploy. Tanpa Volume/`DATA_DIR=/data`, state (posisi, riwayat, setting)
    hilang setiap redeploy.
@@ -107,7 +119,8 @@ Perilaku live:
   atau saldo coin tak dikenal (aset tak dikenal tidak disentuh, open
   diblokir), simbol online dan modal di atas `minTradeUSDT`.
 - Saat start: posisi terbuka di state diverifikasi ke saldo exchange.
-- Exit SL/impas/TP2 dari cek posisi 5 menit yang sama; PnL riwayat dari
+- Exit SL/impas/TP2-atau-TP3 (terkunci saat posisi dibuka) dari cek
+  posisi 5 menit yang sama; PnL riwayat dari
   fill aktual (harga rata-rata + fee order detail bila tersedia).
 - `KILL_SWITCH=true` memblokir open baru, exit tetap jalan.
   `MAX_DAILY_LOSS_USDT` menghentikan open baru setelah rugi close harian

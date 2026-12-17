@@ -83,3 +83,90 @@ test('jadwal scan hanya menit .01 pada jam scan WIB', () => {
   assert.equal(isScanMinute(new Date('2026-12-17T00:02:30Z')), null);
   assert.equal(isScanMinute(new Date('2026-12-17T01:01:30Z')), null); // 08.01 WIB
 });
+
+test('setting filter/exit tersimpan persisten, butuh password+CSRF, tampil di Strategi', async () => {
+  const cfg = tmpCfg({ DASHBOARD_PASSWORD: 'rahasia' });
+  await withServer(cfg, {}, async (base) => {
+    const auth = { authorization: basic('rahasia'), 'content-type': 'application/x-www-form-urlencoded' };
+    const html = await (await fetch(base + '/', { headers: { authorization: basic('rahasia') } })).text();
+    assert.match(html, /Filter likuiditas/);
+    assert.match(html, /≥500 ribu USDT/);
+    assert.match(html, /≥1 juta USDT/);
+    assert.match(html, /≥2 juta USDT/);
+    assert.match(html, /Filter tren EMA50 harian/);
+    assert.match(html, /TP2 \(\+2R\)/);
+    assert.match(html, /TP3 \(\+3R\)/);
+
+    const bad = await fetch(base + '/settings/strategy', {
+      method: 'POST', headers: auth,
+      body: new URLSearchParams({ csrf: 'salah', exitTargetR: '3' }),
+    });
+    assert.equal(bad.status, 403);
+    assert.deepEqual(loadSettings(cfg), {});
+
+    for (const patch of [
+      { liquidityFilter: 'false' },
+      { minVolume24hUsdt: '500000' },
+      { trendFilterEma50: 'true' },
+      { exitTargetR: '3' },
+    ]) {
+      const res = await fetch(base + '/settings/strategy', {
+        method: 'POST', headers: auth, redirect: 'manual',
+        body: new URLSearchParams({ csrf: 'test-csrf', ...patch }),
+      });
+      assert.equal(res.status, 303);
+    }
+    assert.deepEqual(loadSettings(cfg), {
+      liquidityFilter: false, minVolume24hUsdt: 500_000,
+      trendFilterEma50: true, exitTargetR: 3,
+    });
+    const status = await (await fetch(base + '/api/status', { headers: { authorization: basic('rahasia') } })).json();
+    assert.deepEqual(status.strategy, {
+      liquidityFilter: false, minVolume24hUsdt: 500_000,
+      trendFilterEma50: true, exitTargetR: 3, source: 'dashboard',
+    });
+    // Nilai tidak valid ditolak, setting lama tidak berubah.
+    const invalid = await fetch(base + '/settings/strategy', {
+      method: 'POST', headers: auth,
+      body: new URLSearchParams({ csrf: 'test-csrf', exitTargetR: '4' }),
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(loadSettings(cfg).exitTargetR, 3);
+  });
+});
+
+test('tanpa DASHBOARD_PASSWORD setting filter/exit ditolak', async () => {
+  const cfg = tmpCfg();
+  await withServer(cfg, {}, async (base) => {
+    const res = await fetch(base + '/settings/strategy', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: 'test-csrf', liquidityFilter: 'false' }),
+    });
+    assert.equal(res.status, 403);
+    assert.deepEqual(loadSettings(cfg), {});
+  });
+});
+
+test('posisi terbuka lama terkunci TP2 walau setting diganti TP3', async () => {
+  const cfg = tmpCfg({ DASHBOARD_PASSWORD: 'rahasia' });
+  const { saveSettings } = require('../src/settings');
+  const { saveState, emptyState } = require('../src/state');
+  saveSettings(cfg, { exitTargetR: 3 });
+  const state = emptyState(cfg);
+  state.position = {
+    symbol: 'ZROUSDT', modalUsdt: 50, sizingMode: 'tetap',
+    entry: 100, riskDistance: 5, stopLoss: 95, tp1: 105, tp2: 110, tp3: 115,
+    tpHit: 1, score: 55.7, openedAt: new Date().toISOString(), lastPrice: 108,
+    // tanpa exitTargetR: posisi lama
+  };
+  saveState(cfg, state);
+  await withServer(cfg, {}, async (base) => {
+    const html = await (await fetch(base + '/', { headers: { authorization: basic('rahasia') } })).text();
+    assert.match(html, /TP1 \/ Exit penuh/);
+    assert.match(html, /TP2 110/);
+    assert.match(html, /terkunci TP2 sejak dibuka; setting sekarang TP3/);
+    const status = await (await fetch(base + '/api/status', { headers: { authorization: basic('rahasia') } })).json();
+    assert.equal(status.strategy.exitTargetR, 3);
+  });
+});

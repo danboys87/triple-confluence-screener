@@ -4,6 +4,8 @@
 // key diisi Danang sendiri di Railway Variables, tidak pernah di repo/chat.
 
 const COMPOUND_PCTS = [25, 50, 75, 100];
+const LIQUIDITY_THRESHOLDS_USDT = [500_000, 1_000_000, 2_000_000];
+const EXIT_TARGET_RS = [2, 3];
 
 function num(env, key, def) {
   const v = env[key];
@@ -22,6 +24,10 @@ function loadConfig(env = process.env) {
   const compoundPct = num(env, 'COMPOUND_PCT', 100);
   if (!COMPOUND_PCTS.includes(compoundPct)) {
     throw new Error(`COMPOUND_PCT harus salah satu ${COMPOUND_PCTS.join('/')} (dapat ${compoundPct})`);
+  }
+  const exitTargetR = num(env, 'EXIT_TARGET_R', 2);
+  if (!EXIT_TARGET_RS.includes(exitTargetR)) {
+    throw new Error(`EXIT_TARGET_R harus 2 atau 3 (dapat ${exitTargetR})`);
   }
   const liveTrading = bool(env, 'LIVE_TRADING', false);
   const bitgetApiKey = env.BITGET_API_KEY || '';
@@ -50,8 +56,10 @@ function loadConfig(env = process.env) {
     // Strategi (persis Space terakhir)
     driftToleranceR: 0.25,
     maxSignalAgeCandles: 2,
+    liquidityFilter: bool(env, 'LIQUIDITY_FILTER', true),
     minVolume24hUsdt: num(env, 'MIN_VOLUME_24H_USDT', 1_000_000),
     trendFilterEma50: bool(env, 'TREND_FILTER_EMA50', false),
+    exitTargetR,
     feeRate: 0.001, // estimasi spot 0,1%/sisi
     candleLimit: 300,
     // Infrastruktur
@@ -64,4 +72,4 @@ function loadConfig(env = process.env) {
   };
 }
 
-module.exports = { loadConfig, COMPOUND_PCTS };
+module.exports = { loadConfig, COMPOUND_PCTS, LIQUIDITY_THRESHOLDS_USDT, EXIT_TARGET_RS };

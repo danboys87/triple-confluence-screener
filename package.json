@@ -1,0 +1,1 @@
+{"description":"Bot paper Triple Confluence Screener Signal: spot Bitget 4 jam, Top 150 Marketcap, dashboard sederhana. Dry-run/paper saja, tanpa live trading.","engines":{"node":">=18"},"main":"src/index.js","name":"triple-confluence-screener","private":true,"scripts":{"start":"node src/index.js","test":"node --test"},"version":"1.0.0"}

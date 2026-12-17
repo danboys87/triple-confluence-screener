@@ -29,7 +29,7 @@ async function bitget(pathname) {
 // Pair spot USDT yang online. baseCoin huruf kecil = tokenized stock di
 // metadata Bitget, dibuang.
 async function spotSymbols() {
-  const data = await bitget('/api/v2/spot/market/symbols');
+  const data = await bitget('/api/v2/spot/public/symbols');
   return (data || [])
     .filter((r) => r.quoteCoin === 'USDT' && r.status === 'online'
       && r.baseCoin && r.baseCoin === r.baseCoin.toUpperCase())

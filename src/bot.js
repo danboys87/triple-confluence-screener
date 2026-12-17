@@ -699,7 +699,7 @@ h1{font-size:20px;margin:0}
 
 <section id="tab-Screener">
   <div class="note" style="margin-bottom:8px">${scan
-    ? `${scan.checked} pair dicek · ${visibleSignals.length} sinyal Layak/Tunggu · ${scan.hiddenTerlambat} sinyal terlambat disembunyikan`
+    ? `Scan terakhir ${fmtTimeWib(scan.at)} · ${scan.checked} pair dicek · ${visibleSignals.length} sinyal Layak/Tunggu · ${scan.hiddenTerlambat} sinyal terlambat disembunyikan`
     : 'Belum ada hasil scan'}</div>
   ${signalRows}
 </section>

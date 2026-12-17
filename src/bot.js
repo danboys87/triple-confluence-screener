@@ -584,17 +584,11 @@ function dashboardHtml(baseCfg, csrfToken) {
     <div class="card">
       <div class="row"><strong>${escapeHtml(s.symbol)}</strong>
       <span class="badge ${s.status === 'Layak' ? 'green' : 'amber'}">${s.status}</span>
-      <span>skor ${s.score.toFixed(1)}</span></div>
-      <div class="grid">
-        <div><span>Umur</span><strong>${s.ageCandles} candle</strong></div>
-        <div><span>Geser dari close[1]</span><strong>${s.driftR >= 0 ? '+' : ''}${s.driftR.toFixed(2)}R</strong></div>
-        <div><span>Harga pasar</span><strong>${fmtPrice(s.marketPrice)}</strong></div>
-        <div><span>Referensi close[1]</span><strong>${fmtPrice(s.referenceEntry)}</strong></div>
-        <div><span>Entry / SL</span><strong>${fmtPrice(s.entry)} / ${fmtPrice(s.stopLoss)}</strong></div>
-        <div><span>TP1 / TP2 / TP3</span><strong>${fmtPrice(s.tp1)} / ${fmtPrice(s.tp2)} / ${fmtPrice(s.tp3)}</strong></div>
-        <div><span>Volume 24j</span><strong>${money(s.volume24hUsdt)}</strong></div>
-        <div><span>Filter entry</span><strong>${s.filterReasons.length ? escapeHtml(s.filterReasons.join('; ')) : 'lolos'}</strong></div>
-      </div>
+      <span>skor ${s.score.toFixed(1).replace('.', ',')} · umur ${s.ageCandles} candle</span></div>
+      <div class="sigline">Harga ${fmtPrice(s.marketPrice)} · geser ${s.driftR >= 0 ? '+' : ''}${s.driftR.toFixed(2).replace('.', ',')}R dari close[1] ${fmtPrice(s.referenceEntry)}</div>
+      <div class="sigline">Entry ${fmtPrice(s.entry)} · SL ${fmtPrice(s.stopLoss)}</div>
+      <div class="sigline">TP1 ${fmtPrice(s.tp1)} · TP2 ${fmtPrice(s.tp2)} · TP3 ${fmtPrice(s.tp3)}</div>
+      <div class="sigline">Volume 24j ${money(s.volume24hUsdt)} · ${s.filterReasons.length ? escapeHtml(s.filterReasons.join('; ')) : 'filter entry lolos'}</div>
     </div>`).join('')
     : '<div class="card empty">Tidak ada sinyal Layak/Tunggu pada scan terakhir</div>';
 
@@ -610,6 +604,7 @@ function dashboardHtml(baseCfg, csrfToken) {
 body{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;margin:0;padding:16px;max-width:860px;margin-inline:auto}
 .card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:14px;margin:10px 0}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.sigline{margin-top:6px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
 .grid span{display:block;color:#8b949e;font-size:12px}
 .badge{background:#21262d;border-radius:999px;padding:2px 10px;font-size:12px}

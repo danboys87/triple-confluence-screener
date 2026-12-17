@@ -1,7 +1,8 @@
 'use strict';
-// Bot paper Triple Confluence Screener: scan 4 jam (1 menit setelah candle
+// Bot Triple Confluence Screener: scan 4 jam (1 menit setelah candle
 // tutup WIB), cek posisi tiap 5 menit, dashboard sederhana.
-// Dry-run/paper saja — tidak ada order asli, tidak ada API key.
+// Default paper/dry-run. Live spot Bitget hanya bila LIVE_TRADING=true
+// dan ketiga key lengkap di env (lihat src/live.js, src/config.js).
 const http = require('http');
 const crypto = require('crypto');
 const engine = require('./engine');
@@ -10,9 +11,18 @@ const clients = require('./clients');
 const { loadState, saveState } = require('./state');
 const { effectiveConfig, saveSettings } = require('./settings');
 const { COMPOUND_PCTS } = require('./config');
+const live = require('./live');
 
 function log(msg) {
   console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+const modeLabel = (cfg) => (cfg.liveTrading ? 'LIVE' : 'PAPER');
+let sharedLiveClient = null;
+function liveClient(cfg, deps = {}) {
+  if (deps.liveClient) return deps.liveClient;
+  if (!sharedLiveClient) sharedLiveClient = new live.BitgetLiveClient(cfg, { log });
+  return sharedLiveClient;
 }
 
 // --- Scan screener -------------------------------------------------------
@@ -73,7 +83,7 @@ async function evaluateSymbol(symbol, ticker, cfg) {
   return base;
 }
 
-async function scan(baseCfg) {
+async function scan(baseCfg, deps = {}) {
   const cfg = effectiveConfig(baseCfg);
   const state = loadState(cfg);
   const spot = await clients.spotSymbols();
@@ -102,21 +112,9 @@ async function scan(baseCfg) {
       const equity = strategy.equityUsdt(state, cfg);
       const modal = strategy.positionSizeUsdt(equity, cfg);
       if (modal > 0 && equity > 0) {
-        const lv = strategy.levelsFromEntry(pick.marketPrice, pick.riskDistance);
-        state.position = {
-          symbol: pick.symbol,
-          modalUsdt: modal,
-          sizingMode: cfg.compounding ? `compounding ${cfg.compoundPct}%` : 'tetap',
-          ...lv,
-          tpHit: 0,
-          score: pick.score,
-          openedAt: new Date().toISOString(),
-          lastPrice: pick.marketPrice,
-        };
-        opened = state.position;
-        log(`BUKA paper ${pick.symbol} modal ${modal.toFixed(2)} USDT @ ${lv.entry} skor ${pick.score.toFixed(1)}`);
-        await clients.notifyTelegram(cfg,
-          `[PAPER] Buka ${pick.symbol} ${modal.toFixed(2)} USDT @ ${lv.entry} SL ${lv.stopLoss} TP2 ${lv.tp2}`);
+        opened = cfg.liveTrading
+          ? await openLivePosition(cfg, state, pick, modal, deps)
+          : await openPaperPosition(cfg, state, pick, modal);
       }
     }
   }
@@ -136,10 +134,141 @@ async function scan(baseCfg) {
   return state.lastScan;
 }
 
+
+async function openPaperPosition(cfg, state, pick, modal) {
+  const lv = strategy.levelsFromEntry(pick.marketPrice, pick.riskDistance);
+  state.position = {
+    symbol: pick.symbol,
+    modalUsdt: modal,
+    sizingMode: cfg.compounding ? `compounding ${cfg.compoundPct}%` : 'tetap',
+    ...lv,
+    tpHit: 0,
+    score: pick.score,
+    openedAt: new Date().toISOString(),
+    lastPrice: pick.marketPrice,
+  };
+  log(`BUKA paper ${pick.symbol} modal ${modal.toFixed(2)} USDT @ ${lv.entry} skor ${pick.score.toFixed(1)}`);
+  await clients.notifyTelegram(cfg,
+    `[PAPER] Buka ${pick.symbol} ${modal.toFixed(2)} USDT @ ${lv.entry} SL ${lv.stopLoss} TP2 ${lv.tp2}`);
+  return state.position;
+}
+
+// Buka posisi live: pengaman -> rekonsiliasi -> validasi simbol/minimum ->
+// market buy by quote amount -> catat fill aktual. Order belum final
+// ditandai pendingOrder dan memblokir open baru sampai jelas.
+async function openLivePosition(cfg, state, pick, modal, deps = {}) {
+  const block = live.openBlockReason(cfg, { ...state, liveOpenBlock: null });
+  if (block) {
+    log(`open live ${pick.symbol} diblokir: ${block}`);
+    return null;
+  }
+  const client = liveClient(cfg, deps);
+  const recon = await client.reconcileBeforeOpen({ modalUsdt: modal });
+  if (!recon.ok) {
+    for (const r of recon.reasons) log(`rekonsiliasi open ${pick.symbol}: ${r}`);
+    return null;
+  }
+  if (state.liveOpenBlock) state.liveOpenBlock = null; // rekonsiliasi lolos lagi
+  const info = await client.symbolInfo(pick.symbol);
+  const symbolBlock = live.symbolBlockReason(info, modal);
+  if (symbolBlock) {
+    log(`open live diblokir: ${symbolBlock}`);
+    return null;
+  }
+  const positionId = `${pick.symbol}-${pick.signalBarTime}`;
+  const attempt = state.orderAttempts?.[positionId] || 0;
+  const clientOid = live.clientOidFor(positionId, 'buy', attempt);
+  const pending = {
+    side: 'buy', symbol: pick.symbol, clientOid, positionId, attempt,
+    modalUsdt: modal, riskDistance: pick.riskDistance, score: pick.score,
+    signalPrice: pick.marketPrice,
+    sizingMode: cfg.compounding ? `compounding ${cfg.compoundPct}%` : 'tetap',
+    baseCoin: info.baseCoin, quantityPrecision: info.quantityPrecision,
+    placedAt: new Date().toISOString(),
+  };
+  state.pendingOrder = pending;
+  saveState(cfg, state); // catat sebelum kirim: restart tidak kehilangan jejak
+  try {
+    await client.placeMarketOrder({
+      symbol: pick.symbol, side: 'buy', size: modal.toFixed(2), clientOid,
+    });
+  } catch (e) {
+    if (e.definite) {
+      state.pendingOrder = null;
+      saveState(cfg, state);
+      log(`order buy ${pick.symbol} ditolak exchange: ${e.message}`);
+      return null;
+    }
+    log(`order buy ${pick.symbol} status tidak pasti: ${e.message} — pending, open baru diblokir`);
+    return null;
+  }
+  const order = await client.waitForOrder(pick.symbol, clientOid);
+  return settleBuyOrder(cfg, state, pending, order);
+}
+
+// Selesaikan pending buy dari order detail. Filled -> posisi terbuka dari
+// fill aktual. Cancelled/rejected -> pending dibersihkan, attempt naik.
+// Belum final -> pending tetap, open baru terblokir.
+async function settleBuyOrder(cfg, state, pending, order) {
+  if (order && live.isFilled(order) && order.priceAvg > 0) {
+    const feeBase = live.parseFeeBase(order.raw, pending.baseCoin);
+    const qty = Math.max(0, order.baseVolume - feeBase);
+    const entry = order.priceAvg;
+    const lv = strategy.levelsFromEntry(entry, pending.riskDistance);
+    const slippagePct = pending.signalPrice > 0
+      ? ((entry - pending.signalPrice) / pending.signalPrice) * 100 : 0;
+    if (Math.abs(slippagePct) > cfg.maxSlippagePct) {
+      log(`PERINGATAN slippage buy ${pending.symbol}: fill ${entry} vs harga sinyal `
+        + `${pending.signalPrice} (${slippagePct.toFixed(2)}% > ${cfg.maxSlippagePct}%). `
+        + 'Order market sudah terisi, ini deteksi saja, bukan pencegahan.');
+    }
+    state.position = {
+      id: pending.positionId,
+      live: true,
+      symbol: pending.symbol,
+      baseCoin: pending.baseCoin,
+      quantityPrecision: pending.quantityPrecision,
+      qty,
+      modalUsdt: order.quoteVolume > 0 ? order.quoteVolume : pending.modalUsdt,
+      sizingMode: pending.sizingMode,
+      ...lv,
+      tpHit: 0,
+      score: pending.score,
+      openedAt: new Date().toISOString(),
+      lastPrice: entry,
+      buyClientOid: pending.clientOid,
+      buyOrderId: order.orderId,
+      buyFeeUsdt: order.feeUsdt,
+      signalPrice: pending.signalPrice,
+      entrySlippagePct: slippagePct,
+    };
+    state.pendingOrder = null;
+    saveState(cfg, state);
+    log(`BUKA LIVE ${pending.symbol} modal ${state.position.modalUsdt.toFixed(2)} USDT `
+      + `qty ${qty} @ ${entry} skor ${Number(pending.score).toFixed(1)}`);
+    await clients.notifyTelegram(cfg,
+      `[LIVE] Buka ${pending.symbol} ${state.position.modalUsdt.toFixed(2)} USDT @ ${entry} SL ${lv.stopLoss} TP2 ${lv.tp2}`);
+    return state.position;
+  }
+  if (order && live.isFinal(order)) {
+    state.orderAttempts = state.orderAttempts || {};
+    state.orderAttempts[pending.positionId] = (pending.attempt || 0) + 1;
+    state.pendingOrder = null;
+    saveState(cfg, state);
+    log(`order buy ${pending.symbol} berakhir ${order.status}, tidak ada posisi dibuka`);
+    return null;
+  }
+  log(`order buy ${pending.symbol} belum final (status ${order?.status || 'tidak diketahui'}), pending`);
+  return null;
+}
+
 // --- Cek posisi ----------------------------------------------------------
 
-async function closePosition(cfg, state, reason, exitPrice) {
+async function closePosition(cfg, state, reason, exitPrice, deps = {}) {
   const pos = state.position;
+  if (cfg.liveTrading && pos.live) {
+    return closeLivePosition(cfg, state, reason, exitPrice, deps);
+  }
   pos.exitReason = reason;
   const pnl = strategy.closePnl(pos, exitPrice, cfg);
   const record = {
@@ -168,9 +297,143 @@ async function closePosition(cfg, state, reason, exitPrice) {
   return record;
 }
 
-async function checkPosition(baseCfg) {
+// Tutup posisi live: market sell seluruh qty (floor ke presisi simbol).
+// Belum final -> pendingOrder, posisi tetap terbuka di state, open baru
+// terblokir sampai order jelas.
+async function closeLivePosition(cfg, state, reason, triggerPrice, deps = {}) {
+  const pos = state.position;
+  if (state.pendingOrder) {
+    log(`close live ${pos.symbol} menunggu order pending ${state.pendingOrder.clientOid} final`);
+    return null;
+  }
+  const client = liveClient(cfg, deps);
+  const qty = live.floorToPrecision(pos.qty, pos.quantityPrecision);
+  if (!(qty > 0)) {
+    log(`close live ${pos.symbol} gagal: qty ${pos.qty} jadi 0 setelah floor presisi ${pos.quantityPrecision}`);
+    return null;
+  }
+  const attempt = state.orderAttempts?.[`${pos.id}-sell`] || 0;
+  const clientOid = live.clientOidFor(pos.id, 'sell', attempt);
+  const pending = {
+    side: 'sell', symbol: pos.symbol, clientOid, positionId: pos.id, attempt,
+    reason, triggerPrice, qty, placedAt: new Date().toISOString(),
+  };
+  state.pendingOrder = pending;
+  saveState(cfg, state);
+  try {
+    await client.placeMarketOrder({
+      symbol: pos.symbol, side: 'sell',
+      size: live.formatQty(qty, pos.quantityPrecision), clientOid,
+    });
+  } catch (e) {
+    if (e.definite) {
+      state.pendingOrder = null;
+      saveState(cfg, state);
+      log(`order sell ${pos.symbol} ditolak exchange: ${e.message} — posisi tetap terbuka, dicoba lagi cek berikutnya`);
+      return null;
+    }
+    log(`order sell ${pos.symbol} status tidak pasti: ${e.message} — pending`);
+    return null;
+  }
+  const order = await client.waitForOrder(pos.symbol, clientOid);
+  return settleSellOrder(cfg, state, pending, order);
+}
+
+async function settleSellOrder(cfg, state, pending, order) {
+  const pos = state.position;
+  if (!pos) { state.pendingOrder = null; saveState(cfg, state); return null; }
+  if (order && live.isFilled(order) && order.priceAvg > 0) {
+    const exitPrice = order.priceAvg;
+    const sellQuote = order.quoteVolume > 0 ? order.quoteVolume : pending.qty * exitPrice;
+    const buyFee = pos.buyFeeUsdt != null ? pos.buyFeeUsdt : cfg.feeRate * pos.modalUsdt;
+    const sellFee = order.feeUsdt != null ? order.feeUsdt : cfg.feeRate * sellQuote;
+    const feeUsdt = buyFee + sellFee;
+    // PnL dari fill aktual: hasil sell bersih fee sell dikurangi modal
+    // quote yang benar-benar keluar saat buy (fee buy base sudah mengurangi
+    // qty; fee buy USDT ditambahkan sebagai biaya).
+    const netUsdt = (sellQuote - (order.feeUsdt != null ? order.feeUsdt : sellFee))
+      - pos.modalUsdt - (pos.buyFeeUsdt != null ? pos.buyFeeUsdt : 0);
+    const slippagePct = pending.triggerPrice > 0
+      ? ((exitPrice - pending.triggerPrice) / pending.triggerPrice) * 100 : 0;
+    if (Math.abs(slippagePct) > cfg.maxSlippagePct) {
+      log(`PERINGATAN slippage sell ${pos.symbol}: fill ${exitPrice} vs harga pemicu `
+        + `${pending.triggerPrice} (${slippagePct.toFixed(2)}% > ${cfg.maxSlippagePct}%). Deteksi saja.`);
+    }
+    const record = {
+      live: true,
+      symbol: pos.symbol,
+      modalUsdt: pos.modalUsdt,
+      sizingMode: pos.sizingMode,
+      entry: pos.entry,
+      exitPrice,
+      reason: pending.reason,
+      tpHit: pos.tpHit,
+      qty: pending.qty,
+      grossUsdt: sellQuote - pos.modalUsdt,
+      feeUsdt,
+      netUsdt,
+      pnlR: pos.riskDistance > 0 ? (exitPrice - pos.entry) / pos.riskDistance : 0,
+      result: /impas/.test(pending.reason) ? 'impas' : (netUsdt > 0 ? 'menang' : 'kalah'),
+      openedAt: pos.openedAt,
+      closedAt: new Date().toISOString(),
+      buyClientOid: pos.buyClientOid,
+      buyOrderId: pos.buyOrderId,
+      sellClientOid: pending.clientOid,
+      sellOrderId: order.orderId,
+      exitSlippagePct: slippagePct,
+    };
+    state.history.unshift(record);
+    state.closedPnlUsdt = (state.closedPnlUsdt || 0) + netUsdt;
+    state.position = null;
+    state.pendingOrder = null;
+    saveState(cfg, state);
+    log(`TUTUP LIVE ${record.symbol} (${pending.reason}) @ ${exitPrice} PnL net ${netUsdt.toFixed(2)} USDT`);
+    await clients.notifyTelegram(cfg,
+      `[LIVE] Tutup ${record.symbol} (${pending.reason}) PnL net ${netUsdt.toFixed(2)} USDT`);
+    return record;
+  }
+  if (order && live.isFinal(order)) {
+    state.orderAttempts = state.orderAttempts || {};
+    state.orderAttempts[`${pending.positionId}-sell`] = (pending.attempt || 0) + 1;
+    state.pendingOrder = null;
+    saveState(cfg, state);
+    log(`order sell ${pending.symbol} berakhir ${order.status}, posisi tetap terbuka`);
+    return null;
+  }
+  log(`order sell ${pending.symbol} belum final (status ${order?.status || 'tidak diketahui'}), pending`);
+  return null;
+}
+
+// Selesaikan pendingOrder yang tertinggal (restart / belum final kemarin)
+// sebelum keputusan lain. Mengembalikan true bila masih pending.
+async function resolvePendingOrder(cfg, state, deps = {}) {
+  const pending = state.pendingOrder;
+  if (!pending || !cfg.liveTrading) return false;
+  const client = liveClient(cfg, deps);
+  let order = null;
+  try {
+    order = await client.orderByClientOid(pending.symbol, pending.clientOid);
+  } catch (e) {
+    log(`cek pending order ${pending.clientOid} gagal: ${e.message} — tetap pending`);
+    return true;
+  }
+  if (!order) {
+    // Order tidak ada di exchange: kirim ulang aman dengan clientOid sama
+    // lewat jalur open/close normal pada siklus berikutnya.
+    log(`pending order ${pending.clientOid} tidak ditemukan di exchange, pending dibersihkan`);
+    state.pendingOrder = null;
+    saveState(cfg, state);
+    return false;
+  }
+  if (pending.side === 'buy') await settleBuyOrder(cfg, state, pending, order);
+  else await settleSellOrder(cfg, state, pending, order);
+  return Boolean(state.pendingOrder);
+}
+
+async function checkPosition(baseCfg, deps = {}) {
   const cfg = effectiveConfig(baseCfg);
   const state = loadState(cfg);
+  if (await resolvePendingOrder(cfg, state, deps)) return null;
   if (!state.position) return null;
   const tickers = await clients.spotTickers();
   const price = tickers.get(state.position.symbol)?.last;
@@ -178,7 +441,7 @@ async function checkPosition(baseCfg) {
   state.position.lastPrice = price;
   const decision = strategy.exitDecision(state.position, price);
   if (decision.action === 'close') {
-    return closePosition(cfg, state, decision.reason, decision.exitPrice);
+    return closePosition(cfg, state, decision.reason, decision.exitPrice, deps);
   }
   if (decision.action === 'tp1') {
     state.position.tpHit = 1;
@@ -188,14 +451,18 @@ async function checkPosition(baseCfg) {
   return null;
 }
 
-async function manualClose(baseCfg) {
+async function manualClose(baseCfg, deps = {}) {
   const cfg = effectiveConfig(baseCfg);
   const state = loadState(cfg);
+  if (await resolvePendingOrder(cfg, state, deps)) {
+    return { ok: false, detail: 'ada order pending belum final, tunggu sampai jelas' };
+  }
   if (!state.position) return { ok: false, detail: 'tidak ada posisi terbuka' };
   const tickers = await clients.spotTickers();
   const price = tickers.get(state.position.symbol)?.last;
   if (!(price > 0)) return { ok: false, detail: 'harga tidak tersedia, posisi tidak ditutup' };
-  const record = await closePosition(cfg, state, 'manual (dashboard)', price);
+  const record = await closePosition(cfg, state, 'manual (dashboard)', price, deps);
+  if (!record) return { ok: false, detail: 'order close belum final/ditolak, posisi masih terbuka' };
   return { ok: true, detail: `posisi ${record.symbol} ditutup manual`, record };
 }
 
@@ -273,7 +540,7 @@ function dashboardHtml(baseCfg, csrfToken) {
   const posCard = pos ? `
     <div class="card">
       <div class="row"><strong>${escapeHtml(pos.symbol)}</strong>
-      <span class="badge">LONG paper</span></div>
+      <span class="badge">LONG ${cfg.liveTrading ? 'live' : 'paper'}</span></div>
       <div class="grid">
         <div><span>Modal</span><strong>${money(pos.modalUsdt)} (${escapeHtml(pos.sizingMode)})</strong></div>
         <div><span>Entry</span><strong>${fmtPrice(pos.entry)}</strong></div>
@@ -348,6 +615,7 @@ body{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;margin:0;
 .badge{background:#21262d;border-radius:999px;padding:2px 10px;font-size:12px}
 .badge.green{background:#14301f;color:#3ddc84}.badge.amber{background:#3a2d10;color:#e3b341}
 .badge.paper{background:#1c2b4a;color:#79b8ff}
+.badge.live{background:#5c2626;color:#ff8a8a}
 .pos{color:#3ddc84}.neg{color:#ff8a8a}
 .note{color:#8b949e;font-size:13px;margin-top:8px}
 .empty{color:#8b949e;text-align:center}
@@ -364,7 +632,7 @@ body{background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;margin:0;
 section{display:none}section.active{display:block}
 h1{font-size:20px;margin:0}
 </style></head><body>
-<div class="row"><h1>Triple Confluence Screener</h1><span class="badge paper">PAPER</span></div>
+<div class="row"><h1>Triple Confluence Screener</h1><span class="badge ${cfg.liveTrading ? 'live' : 'paper'}">${modeLabel(cfg)}</span></div>
 <div class="note">Spot Bitget 4 jam · Top 150 Marketcap · scan 03.01/07.01/11.01/15.01/19.01/23.01 WIB · cek posisi tiap 5 menit</div>
 <nav class="tabs">
   ${['Dashboard', 'Screener', 'Posisi', 'Strategi'].map((t) =>
@@ -407,7 +675,14 @@ h1{font-size:20px;margin:0}
     <p>Exit: SL -1R, setelah TP1 stop impas, exit penuh TP2 +2R (TP3 referensi).
     Fee estimasi 0,1%/sisi. Modal tetap ${money(cfg.positionUsdt)} atau compounding
     persen equity, bisa diganti di Dashboard.</p>
-    <p class="note">Dry-run/paper saja. Tidak ada order asli dan tidak ada API key di bot ini.</p>
+    ${cfg.liveTrading ? `<p><strong>Mode LIVE</strong> spot Bitget. Pengaman aktif:
+    kill switch ${cfg.killSwitch ? 'AKTIF (open baru diblokir)' : 'mati'},
+    batas rugi harian ${money(cfg.maxDailyLossUsdt)},
+    peringatan slippage di atas ${cfg.maxSlippagePct}%.
+    Order market buy/sell dengan clientOid deterministik, rekonsiliasi saldo
+    dan order tak dikenal sebelum open. Modul live belum teruji order asli.</p>`
+    : `<p class="note">Mode PAPER/dry-run. Live hanya aktif bila LIVE_TRADING=true
+    dan ketiga key Bitget lengkap di Railway Variables.</p>`}
   </div>
 </section>
 
@@ -441,7 +716,7 @@ function createDashboardServer(baseCfg, runtime = {}, options = {}) {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, paper: true }));
+        return res.end(JSON.stringify({ ok: true, mode: modeLabel(baseCfg).toLowerCase() }));
       }
       if (baseCfg.dashboardPassword) {
         const auth = req.headers.authorization || '';
@@ -460,7 +735,14 @@ function createDashboardServer(baseCfg, runtime = {}, options = {}) {
         const st = dashboardStatus(baseCfg);
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({
-          paper: true,
+          mode: modeLabel(baseCfg).toLowerCase(),
+          live: baseCfg.liveTrading ? {
+            killSwitch: baseCfg.killSwitch,
+            maxDailyLossUsdt: baseCfg.maxDailyLossUsdt,
+            maxSlippagePct: baseCfg.maxSlippagePct,
+            pendingOrder: st.state.pendingOrder,
+            openBlock: live.openBlockReason(st.cfg, st.state),
+          } : null,
           equityUsdt: st.equity,
           closedPnlUsdt: st.state.closedPnlUsdt,
           position: st.state.position,
@@ -523,10 +805,39 @@ function createDashboardServer(baseCfg, runtime = {}, options = {}) {
 
 // --- Runner --------------------------------------------------------------
 
-async function run(cfg) {
+async function run(cfg, deps = {}) {
+  // Tolak buku paper dipakai live (dan sebaliknya) sebelum apa pun jalan.
+  const initialState = loadState(cfg);
+  saveState(cfg, initialState);
+  if (cfg.liveTrading) {
+    const client = liveClient(cfg, deps);
+    try {
+      const verify = await client.verifyOpenPosition(initialState.position);
+      if (!verify.ok) {
+        initialState.liveOpenBlock = verify.reasons.join('; ');
+        saveState(cfg, initialState);
+        for (const r of verify.reasons) log(`rekonsiliasi start LIVE: ${r}`);
+      } else if (initialState.liveOpenBlock) {
+        initialState.liveOpenBlock = null;
+        saveState(cfg, initialState);
+      }
+      if (initialState.pendingOrder) {
+        log(`ada pending order ${initialState.pendingOrder.clientOid} dari sesi sebelumnya, `
+          + 'akan diselesaikan pada cek posisi pertama; open baru terblokir sampai final');
+      }
+    } catch (e) {
+      log(`rekonsiliasi start LIVE gagal: ${e.message} — open baru diblokir sampai rekonsiliasi lolos`);
+      initialState.liveOpenBlock = `rekonsiliasi start gagal: ${e.message}`;
+      saveState(cfg, initialState);
+    }
+  }
   const server = createDashboardServer(cfg);
   await new Promise((resolve) => server.listen(cfg.port, resolve));
-  log(`dashboard http://localhost:${cfg.port} (PAPER)`);
+  log(`dashboard http://localhost:${cfg.port} (${modeLabel(cfg)})`);
+  if (cfg.liveTrading) {
+    log(`LIVE spot Bitget. Kill switch ${cfg.killSwitch ? 'AKTIF' : 'mati'}, `
+      + `batas rugi harian ${cfg.maxDailyLossUsdt} USDT, peringatan slippage > ${cfg.maxSlippagePct}%`);
+  }
   const eff = effectiveConfig(cfg);
   log(`modal: ${eff.compounding ? `compounding ${eff.compoundPct}% equity` : `tetap ${eff.positionUsdt} USDT`}`);
 
@@ -534,11 +845,11 @@ async function run(cfg) {
   const safeScan = async (why) => {
     if (scanning) return;
     scanning = true;
-    try { await scan(cfg); } catch (e) { log(`scan (${why}) gagal: ${e.message}`); }
+    try { await scan(cfg, deps); } catch (e) { log(`scan (${why}) gagal: ${e.message}`); }
     scanning = false;
   };
   const safeCheck = async () => {
-    try { await checkPosition(cfg); } catch (e) { log(`cek posisi gagal: ${e.message}`); }
+    try { await checkPosition(cfg, deps); } catch (e) { log(`cek posisi gagal: ${e.message}`); }
   };
 
   if (cfg.runScanOnStart) safeScan('start');
@@ -559,5 +870,6 @@ async function run(cfg) {
 
 module.exports = {
   run, scan, checkPosition, manualClose, closePosition,
+  openLivePosition, closeLivePosition, resolvePendingOrder,
   createDashboardServer, dashboardStatus, isScanMinute, jakartaParts, log,
 };

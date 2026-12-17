@@ -1,8 +1,10 @@
-# Triple Confluence Screener (paper)
+# Triple Confluence Screener
 
-Bot **dry-run/paper** strategi Triple Confluence Screener Signal, versi repo
-dari Space-nya. **Tidak ada live trading di repo ini**: tidak ada API key,
-tidak ada order asli, hanya data publik Bitget + CoinGecko dan buku paper.
+Bot strategi Triple Confluence Screener Signal, versi repo dari Space-nya.
+**Default paper/dry-run.** Modul live spot Bitget tersedia tapi hanya aktif
+bila `LIVE_TRADING=true` dan ketiga key Bitget lengkap di environment;
+tanpa itu bot jalan paper seperti biasa dan tidak menyentuh endpoint
+private. **Modul live belum teruji dengan order asli** — uji kecil dulu.
 
 ## Strategi
 
@@ -16,7 +18,7 @@ tidak ada order asli, hanya data publik Bitget + CoinGecko dan buku paper.
   berlawanan + buffer 0,25 ATR; TP1/TP2/TP3 = 1R/2R/3R.
 - Status sinyal: **Layak** geseran harga pasar dari `close[1]` ≤ 0,25R,
   **Tunggu** 0,25–1R, **Terlambat** > 1R atau TP1 referensi sudah tersentuh.
-  Entry paper hanya Layak berumur ≤ 2 candle, skor ranking 0–100 tertinggi,
+  Entry hanya Layak berumur ≤ 2 candle, skor ranking 0–100 tertinggi,
   maks 1 posisi. Filter likuiditas volume 24 jam ≥ 1.000.000 USDT.
   Filter tren EMA50 harian tersedia sebagai opsi, default mati.
 - Entry paper di harga pasar saat scan, SL/TP digeser jarak R sama.
@@ -40,8 +42,7 @@ Tab Dashboard/Screener/Posisi/Strategi, gelap dan ringkas: kartu
 equity/PnL close/menang-kalah-impas, kartu posisi terbuka dengan PnL
 floating dan tombol tutup manual (konfirmasi), kontrol modal
 tetap/compounding, screener hanya sinyal Layak + Tunggu (Terlambat
-disembunyikan, jumlahnya disebut), riwayat close. Badge **PAPER** selalu
-tampil. `/health` terbuka, `/api/status` JSON.
+disembunyikan, jumlahnya disebut), riwayat close. Badge **PAPER**/**LIVE** selalu tampil sesuai mode. `/health` terbuka, `/api/status` JSON.
 
 Mengubah setting dan close manual butuh `DASHBOARD_PASSWORD` terpasang
 (Basic Auth, username bebas). Tanpa password, dashboard hanya bisa dibaca
@@ -71,5 +72,46 @@ langsung (tidak ada file `.env` yang dimuat otomatis).
    hilang setiap redeploy.
 
 Buku paper di sini terpisah dari Space; jangan campurkan statistiknya.
-Hasil paper belum kena slippage, jadi angka live (kalau suatu hari dibuat)
-akan lebih buruk dari buku ini.
+Hasil paper belum kena slippage, jadi angka live akan lebih buruk dari
+buku paper ini.
+
+## Live (opsional, belum teruji order asli)
+
+Bot siap live tinggal konfigurasi Railway, tapi **modul live belum pernah
+mengirim order asli**; endpoint/field mengikuti dokumentasi Bitget API v2
+spot dan test mock. Perlakukan deploy live pertama sebagai uji kecil.
+
+Syarat sebelum `LIVE_TRADING=true`:
+
+1. **Repo dibuat private** dulu.
+2. **Service + Volume terpisah** dari paper, `DATA_DIR=/data` bersih.
+   Bot menolak start bila state paper terdeteksi saat live (dan sebaliknya).
+3. **Sub-account Bitget khusus bot**, API key **Read + Trade saja, tanpa
+   Withdraw/Transfer**, saldo hanya dana uji. Key diisi Danang sendiri
+   sebagai Railway Variables — jangan pernah di repo/chat:
+   - `LIVE_TRADING=true`
+   - `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE`
+   - `DASHBOARD_PASSWORD` (wajib, dashboard publik)
+   - opsional pengaman: `KILL_SWITCH=false`, `MAX_DAILY_LOSS_USDT=10`,
+     `MAX_SLIPPAGE_PCT=1`, `POSITION_USDT` kecil dulu (mis. 10–20).
+4. Satu replica saja.
+
+Perilaku live:
+
+- Market buy by quote amount (USDT), market sell seluruh qty posisi
+  (floor ke `quantityPrecision` simbol), `clientOid` deterministik dari
+  sinyal/posisi: error jaringan dicek ke order existing dulu, tidak
+  kirim ulang membabi buta. Order belum final ditandai pending dan
+  memblokir open baru sampai jelas.
+- Sebelum open: rekonsiliasi saldo USDT cukup, tidak ada order terbuka
+  atau saldo coin tak dikenal (aset tak dikenal tidak disentuh, open
+  diblokir), simbol online dan modal di atas `minTradeUSDT`.
+- Saat start: posisi terbuka di state diverifikasi ke saldo exchange.
+- Exit SL/impas/TP2 dari cek posisi 5 menit yang sama; PnL riwayat dari
+  fill aktual (harga rata-rata + fee order detail bila tersedia).
+- `KILL_SWITCH=true` memblokir open baru, exit tetap jalan.
+  `MAX_DAILY_LOSS_USDT` menghentikan open baru setelah rugi close harian
+  melewati batas. `MAX_SLIPPAGE_PCT` hanya deteksi + log peringatan:
+  order market yang sudah terisi tidak bisa dibatalkan.
+- Dashboard badge **LIVE** merah, tab Strategi menampilkan pengaman aktif,
+  key tidak pernah ditampilkan/dilog.
